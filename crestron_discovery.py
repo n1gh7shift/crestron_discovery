@@ -1,96 +1,250 @@
 #!/usr/bin/env python3
+"""
+Crestron UDP Discovery
 
-import socket
-import time
+Detects Crestron devices on the local network using their built-in
+auto-discovery service (unauthenticated UDP, port 41794) -- the same
+mechanism Crestron Toolbox uses to populate its device list.
+
+Protocol (reverse-engineered, cross-checked against live hardware):
+  Request  : 266 bytes = 10-byte header + ASCII sender name, zero-padded.
+             header = 14 00 00 00 01 04 00 03 00 00
+  Response : 394 bytes, first byte 0x15. Device hostname at offset 10
+             (null-padded); an info block at offset 266 of the form
+             "MODEL [vVERSION (BUILD DATE), #SERIAL] @E-MACADDR"
+             (serial is prefixed '#' or '%'; MAC is 12 hex digits).
+
+Notes:
+  * LAN/VLAN only -- the broadcast does not cross routers.
+  * Close Crestron Toolbox first; it holds UDP 41794 and the bind fails.
+  * Passive device identification only: it does not log in or change config.
+
+Stdlib only; runs on Windows, Linux and macOS.
+
+Usage:
+    python crestron_discovery.py                  # scan all local subnets, 6s
+    python crestron_discovery.py -t 10            # longer window
+    python crestron_discovery.py -b 10.0.5.255    # add a directed broadcast
+    python crestron_discovery.py --json           # machine-readable output
+    python crestron_discovery.py --csv            # CSV output
+    python crestron_discovery.py --raw            # include raw reply hex
+"""
+
+import argparse
+import csv
+import io
+import json
 import re
+import socket
+import sys
+import time
 
 PORT = 41794
-BROADCAST_IP = "255.255.255.255"
-REPEATS = 3
-TIMEOUT = 5
-PACKET_LEN = 266
+HEADER = bytes([0x14, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x03, 0x00, 0x00])
+REQUEST_LEN = 266
+NAME_OFFSET = 10
 
-hostname = socket.gethostname().encode()
+RESP_MAGIC = 0x15
+HOSTNAME_OFFSET = 10
+HOSTNAME_LEN = 256
+INFO_OFFSET = 266
 
-# Build discovery packet
-packet = (
-    b"\x14\x00\x00\x00\x01\x04\x00\x03\x00\x00"
-    + hostname
-    + b"\x00\x00"
-)
-packet += b"\x00" * (PACKET_LEN - len(packet))
+# Info block: "MODEL [vVERSION (BUILD), #SERIAL] @E-MAC"
+RE_MODEL = re.compile(r"^\s*(\S+)")
+RE_FIRMWARE = re.compile(r"\[v((?:\d+\.)*\d+)")
+RE_BUILD = re.compile(r"\(([^)]+)\)")
+RE_SERIAL = re.compile(r"[#%]([^\]\s]+)")          # serial is prefixed # or %
+RE_MAC = re.compile(r"@E-([0-9a-fA-F]{12})")
 
-sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-sock.bind(("", PORT))
-sock.settimeout(TIMEOUT)
 
-print(
-    "IP_ADDRESS        HOSTNAME               DEVICE_TYPE   FW_VERSION       MAC_ADDRESS"
-)
-print(
-    "----------------------------------------------------------------------------------"
-)
+def build_request(sender_name):
+    """266-byte discovery request: header + ASCII name, zero-padded."""
+    pkt = bytearray(REQUEST_LEN)
+    pkt[0:len(HEADER)] = HEADER
+    name = sender_name.encode("ascii", "ignore")[: REQUEST_LEN - NAME_OFFSET - 1]
+    pkt[NAME_OFFSET:NAME_OFFSET + len(name)] = name
+    return bytes(pkt)
 
-seen = set()
 
-# Send discovery packets
-for _ in range(REPEATS):
-    sock.sendto(packet, (BROADCAST_IP, PORT))
-    time.sleep(0.2)
-
-start = time.time()
-
-while time.time() - start < TIMEOUT:
+def local_ipv4s():
+    """Best-effort list of this host's IPv4 addresses (stdlib only)."""
+    addrs = set()
     try:
-        data, (ip, _) = sock.recvfrom(2048)
-    except socket.timeout:
-        break
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addrs.add(info[4][0])
+    except OSError:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        addrs.add(s.getsockname()[0])
+        s.close()
+    except OSError:
+        pass
+    addrs.discard("127.0.0.1")
+    return sorted(addrs)
 
-    # Only responses start with 0x15 00
-    if not data.startswith(b"\x15\x00"):
-        continue
 
-    text = data.decode("ascii", errors="ignore")
+def default_broadcasts(extra):
+    """Limited broadcast + a /24 directed broadcast per local IPv4, + extras.
 
-    # Hostname
-    host = None
-    for part in data.split(b"\x00"):
-        if re.fullmatch(rb"[A-Z0-9_-]{4,}", part):
-            host = part.decode()
-            break
+    The per-interface directed broadcast is the key fix over a single
+    255.255.255.255 send: on a multi-homed host the limited broadcast only
+    egresses one interface, so devices on other subnets are never queried.
+    """
+    targets = ["255.255.255.255"]
+    for ip in local_ipv4s():
+        parts = ip.split(".")
+        if len(parts) == 4:
+            targets.append(".".join(parts[:3] + ["255"]))
+    targets.extend(extra or [])
+    seen, out = set(), []
+    for t in targets:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
 
-    if not host:
-        continue
 
-    # Device type (e.g. TSW-1060, RMC4)
-    dev_match = re.search(r"([A-Z0-9-]+) \[v", text)
-    if not dev_match:
-        continue
-    device_type = dev_match.group(1)
+def parse_reply(data):
+    """Return a dict of device fields, or None if it isn't a discovery reply."""
+    if len(data) <= HOSTNAME_OFFSET or data[0] != RESP_MAGIC:
+        return None
 
-    # Firmware version
-    fw_match = re.search(r"\[v([0-9.]+)", text)
-    if not fw_match:
-        continue
-    fw_version = fw_match.group(1)
+    hostname = data[HOSTNAME_OFFSET:HOSTNAME_OFFSET + HOSTNAME_LEN]
+    hostname = hostname.split(b"\x00", 1)[0].decode("ascii", "replace").strip()
 
-    # MAC address
-    mac_match = re.search(r"@E-([0-9a-f]{12})", text)
-    if not mac_match:
-        continue
+    info = ""
+    if len(data) > INFO_OFFSET:
+        info = data[INFO_OFFSET:].replace(b"\x00", b" ").decode("ascii", "replace").strip()
 
-    mac_raw = mac_match.group(1)
-    mac = ":".join(mac_raw[i:i + 2] for i in range(0, 12, 2))
+    # Fallback: null-split everything after the header, keep printable tokens.
+    if not hostname or not info:
+        fields = []
+        for chunk in data[HOSTNAME_OFFSET:].split(b"\x00"):
+            t = chunk.decode("ascii", "ignore").strip()
+            if t and re.match(r"^[\x20-\x7e]+$", t) and re.search(r"[A-Za-z]", t):
+                fields.append(t)
+        if not hostname and fields:
+            hostname = fields[0]
+        if not info and fields:
+            info = fields[-1]
 
-    key = (ip, mac)
-    if key in seen:
-        continue
-    seen.add(key)
+    def grp(rx):
+        m = rx.search(info)
+        return m.group(1) if m else ""
 
-    print(
-        f"{ip:<17} {host:<21} {device_type:<13} {fw_version:<16} {mac}"
-    )
+    mac_raw = grp(RE_MAC).lower()
+    mac = ":".join(mac_raw[i:i + 2] for i in range(0, 12, 2)) if mac_raw else ""
 
-sock.close()
+    return {
+        "hostname": hostname,
+        "model": grp(RE_MODEL),
+        "firmware": grp(RE_FIRMWARE),
+        "build": grp(RE_BUILD),
+        "serial": grp(RE_SERIAL),
+        "mac": mac,
+        "info": info,
+    }
+
+
+def scan(sender_name, timeout, broadcasts):
+    """Broadcast discovery and collect replies keyed by source IP."""
+    request = build_request(sender_name)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    try:
+        sock.bind(("0.0.0.0", PORT))
+    except OSError as e:
+        raise SystemExit(
+            f"ERROR: cannot bind UDP {PORT}: {e}\n"
+            "Is Crestron Toolbox (or another scanner) running? Close it and retry."
+        )
+    sock.settimeout(0.3)
+
+    mine = set(local_ipv4s())
+    deadline = time.time() + timeout
+    next_sends = [time.time(), time.time() + timeout / 3.0, time.time() + 2 * timeout / 3.0]
+    found = {}
+
+    while time.time() < deadline:
+        if next_sends and time.time() >= next_sends[0]:
+            next_sends.pop(0)
+            for bcast in broadcasts:
+                try:
+                    sock.sendto(request, (bcast, PORT))
+                except OSError:
+                    pass
+        try:
+            data, addr = sock.recvfrom(2048)
+        except socket.timeout:
+            continue
+        ip = addr[0]
+        if ip in mine or data == request:
+            continue
+        parsed = parse_reply(data)
+        if not parsed:
+            continue
+        parsed["ip"] = ip
+        parsed["raw"] = data.hex()
+        found.setdefault(ip, parsed)
+
+    sock.close()
+    return list(found.values())
+
+
+def print_table(devices, show_raw):
+    hdr = f"{'IP_ADDRESS':<16} {'MODEL':<16} {'FW_VERSION':<16} {'MAC':<18} {'SERIAL':<16} HOSTNAME"
+    print(hdr)
+    print("-" * len(hdr))
+    for d in sorted(devices, key=lambda x: tuple(int(o) for o in x['ip'].split('.'))):
+        print(f"{d['ip']:<16} {d['model'] or '?':<16} {d['firmware'] or '?':<16} "
+              f"{d['mac'] or '?':<18} {d['serial'] or '?':<16} {d['hostname'] or '?'}")
+        if d["build"]:
+            print(f"{'':<16} built {d['build']}")
+        if show_raw:
+            print(f"{'':<16} raw[{len(d['raw'])//2}]: {d['raw']}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Detect Crestron devices via UDP auto-discovery (port 41794).")
+    ap.add_argument("-t", "--timeout", type=float, default=6.0,
+                    help="listen window in seconds (default 6)")
+    ap.add_argument("-n", "--name", default=socket.gethostname(),
+                    help="sender name field (cosmetic)")
+    ap.add_argument("-b", "--broadcast", action="append", metavar="ADDR",
+                    help="additional broadcast target (repeatable), e.g. 10.0.5.255")
+    ap.add_argument("--json", action="store_true", help="output JSON")
+    ap.add_argument("--csv", action="store_true", help="output CSV")
+    ap.add_argument("--raw", action="store_true", help="include raw reply hex (table mode)")
+    args = ap.parse_args(argv)
+
+    targets = default_broadcasts(args.broadcast)
+    quiet = args.json or args.csv
+    if not quiet:
+        print(f"Broadcasting discovery to {', '.join(targets)} on UDP {PORT} "
+              f"(sender '{args.name}', {args.timeout:g}s window)...\n")
+
+    devices = scan(args.name, args.timeout, targets)
+
+    cols = ["ip", "hostname", "model", "firmware", "build", "serial", "mac"]
+    if args.json:
+        print(json.dumps([{k: d[k] for k in cols} for d in devices], indent=2))
+    elif args.csv:
+        buf = io.StringIO()
+        w = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        for d in devices:
+            w.writerow({k: d[k] for k in cols})
+        sys.stdout.write(buf.getvalue())
+    else:
+        print_table(devices, args.raw)
+        print(f"\nDone. {len(devices)} Crestron device(s) found.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
