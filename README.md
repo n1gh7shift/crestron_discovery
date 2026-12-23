@@ -21,10 +21,16 @@ IP_ADDRESS       MODEL            FW_VERSION       MAC                SERIAL    
 python crestron_discovery.py                 # scan all local subnets, 6s window
 python crestron_discovery.py -t 10           # longer listen window
 python crestron_discovery.py -b 10.0.5.255   # add a directed broadcast (other VLAN)
+python crestron_discovery.py --no-web        # skip the TCP 443 web-UI check
 python crestron_discovery.py --json          # machine-readable output
 python crestron_discovery.py --csv           # CSV for inventory
 python crestron_discovery.py --raw           # include raw reply hex (table mode)
 ```
+
+After discovery, each device is probed with a quick parallel **TCP connect to
+port 443** to flag whether it exposes a web UI (`WEB` column; `web: true/false`
+in JSON/CSV). It's a bare connect, no HTTP request is sent. Disable with
+`--no-web`.
 
 - **Python 3.7+**, standard library only. Runs on Windows, Linux and macOS.
 - No elevated privileges needed on Windows; on Linux/macOS, binding UDP 41794
@@ -75,8 +81,9 @@ The original script failed to find devices in common setups. The fixes:
 3. **Don't drop devices for missing fields.** MAC, serial and version are
    extracted when present but are no longer mandatory, so unusual devices still
    show up. Serial recognises both the `#` and `%` prefixes.
-4. **Added:** JSON/CSV output, serial-number extraction, repeated sends across
-   the listen window, and self-reply filtering.
+4. **Added:** JSON/CSV output, serial-number extraction, a follow-up TCP 443
+   web-UI check (`--no-web` to skip), repeated sends across the listen window,
+   and self-reply filtering.
 
 ## License
 

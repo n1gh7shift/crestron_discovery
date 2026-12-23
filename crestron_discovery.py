@@ -14,10 +14,14 @@ Protocol (reverse-engineered, cross-checked against live hardware):
              "MODEL [vVERSION (BUILD DATE), #SERIAL] @E-MACADDR"
              (serial is prefixed '#' or '%'; MAC is 12 hex digits).
 
+After discovery, each device is probed with a quick TCP connect to port 443
+to flag whether it exposes a web UI (disable with --no-web).
+
 Notes:
   * LAN/VLAN only -- the broadcast does not cross routers.
   * Close Crestron Toolbox first; it holds UDP 41794 and the bind fails.
   * Passive device identification only: it does not log in or change config.
+    The 443 check is a bare TCP connect -- no request is sent.
 
 Stdlib only; runs on Windows, Linux and macOS.
 
@@ -25,6 +29,7 @@ Usage:
     python crestron_discovery.py                  # scan all local subnets, 6s
     python crestron_discovery.py -t 10            # longer window
     python crestron_discovery.py -b 10.0.5.255    # add a directed broadcast
+    python crestron_discovery.py --no-web         # skip the TCP 443 web check
     python crestron_discovery.py --json           # machine-readable output
     python crestron_discovery.py --csv            # CSV output
     python crestron_discovery.py --raw            # include raw reply hex
@@ -38,8 +43,10 @@ import re
 import socket
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 PORT = 41794
+HTTPS_PORT = 443
 HEADER = bytes([0x14, 0x00, 0x00, 0x00, 0x01, 0x04, 0x00, 0x03, 0x00, 0x00])
 REQUEST_LEN = 266
 NAME_OFFSET = 10
@@ -104,6 +111,25 @@ def default_broadcasts(extra):
             seen.add(t)
             out.append(t)
     return out
+
+
+def tcp_open(ip, port=HTTPS_PORT, timeout=1.0):
+    """True if a TCP connect to ip:port succeeds (a bare connect, no request)."""
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def add_web_status(devices, timeout=1.0):
+    """Probe each device's TCP 443 in parallel; set d['web'] = True/False."""
+    if not devices:
+        return
+    with ThreadPoolExecutor(max_workers=min(32, len(devices))) as ex:
+        results = ex.map(lambda d: tcp_open(d["ip"], HTTPS_PORT, timeout), devices)
+        for d, ok in zip(devices, results):
+            d["web"] = ok
 
 
 def parse_reply(data):
@@ -195,13 +221,16 @@ def scan(sender_name, timeout, broadcasts):
     return list(found.values())
 
 
-def print_table(devices, show_raw):
-    hdr = f"{'IP_ADDRESS':<16} {'MODEL':<16} {'FW_VERSION':<16} {'MAC':<18} {'SERIAL':<16} HOSTNAME"
+def print_table(devices, show_raw, show_web):
+    web_col = f"{'WEB':<5}" if show_web else ""
+    hdr = (f"{'IP_ADDRESS':<16} {'MODEL':<16} {'FW_VERSION':<16} {'MAC':<18} "
+           f"{'SERIAL':<16} {web_col}HOSTNAME")
     print(hdr)
     print("-" * len(hdr))
     for d in sorted(devices, key=lambda x: tuple(int(o) for o in x['ip'].split('.'))):
+        web = f"{('yes' if d.get('web') else '-'):<5}" if show_web else ""
         print(f"{d['ip']:<16} {d['model'] or '?':<16} {d['firmware'] or '?':<16} "
-              f"{d['mac'] or '?':<18} {d['serial'] or '?':<16} {d['hostname'] or '?'}")
+              f"{d['mac'] or '?':<18} {d['serial'] or '?':<16} {web}{d['hostname'] or '?'}")
         if d["build"]:
             print(f"{'':<16} built {d['build']}")
         if show_raw:
@@ -217,6 +246,8 @@ def main(argv=None):
                     help="sender name field (cosmetic)")
     ap.add_argument("-b", "--broadcast", action="append", metavar="ADDR",
                     help="additional broadcast target (repeatable), e.g. 10.0.5.255")
+    ap.add_argument("--no-web", action="store_true",
+                    help="skip the follow-up TCP 443 web-UI check")
     ap.add_argument("--json", action="store_true", help="output JSON")
     ap.add_argument("--csv", action="store_true", help="output CSV")
     ap.add_argument("--raw", action="store_true", help="include raw reply hex (table mode)")
@@ -230,7 +261,13 @@ def main(argv=None):
 
     devices = scan(args.name, args.timeout, targets)
 
+    show_web = not args.no_web
+    if show_web:
+        add_web_status(devices)
+
     cols = ["ip", "hostname", "model", "firmware", "build", "serial", "mac"]
+    if show_web:
+        cols.append("web")
     if args.json:
         print(json.dumps([{k: d[k] for k in cols} for d in devices], indent=2))
     elif args.csv:
@@ -241,7 +278,7 @@ def main(argv=None):
             w.writerow({k: d[k] for k in cols})
         sys.stdout.write(buf.getvalue())
     else:
-        print_table(devices, args.raw)
+        print_table(devices, args.raw, show_web)
         print(f"\nDone. {len(devices)} Crestron device(s) found.")
     return 0
 
